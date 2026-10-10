@@ -3,7 +3,9 @@ brokered OAuth row with an opaque bearer rotates on its stored expiry."""
 
 from __future__ import annotations
 
+import builtins
 import json
+import sys
 import time
 
 import hermes_cli.auth
@@ -20,6 +22,27 @@ def _pool_row(provider: str, *, access: str, expires_at_ms: int) -> dict:
 
 def _write_pool(home, provider: str, row: dict) -> None:
     (home / "auth.json").write_text(json.dumps({"version": 1, "credential_pool": {provider: [row]}}))
+
+
+def test_solstice_profile_registers_when_httpx_is_unavailable(monkeypatch):
+    """Bootstrap discovery must register Solstice before the runtime HTTP client is installed."""
+    for module_name in list(sys.modules):
+        if module_name.startswith("plugins.model_providers.solstice") or module_name == "agent.gemini_native_adapter":
+            del sys.modules[module_name]
+    providers._REGISTRY.pop("solstice", None)
+    providers._ALIASES.pop("solstice-oauth", None)
+
+    real_import = builtins.__import__
+
+    def deny_httpx(name, globals=None, locals=None, fromlist=(), level=0):
+        if name == "httpx" or name.startswith("httpx."):
+            raise ModuleNotFoundError("No module named 'httpx'", name="httpx")
+        return real_import(name, globals, locals, fromlist, level)
+
+    monkeypatch.setattr(builtins, "__import__", deny_httpx)
+    providers._import_plugin_dir(providers._BUNDLED_PLUGINS_DIR / "solstice", "bundled")
+
+    assert providers._REGISTRY["solstice"].hidden is True
 
 
 def test_solstice_is_off_every_discovery_surface_until_signed_in_but_always_resolves(monkeypatch, tmp_path):
