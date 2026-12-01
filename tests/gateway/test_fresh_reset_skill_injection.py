@@ -26,6 +26,8 @@ a context-note prepend into the agent's prompt — both wrong for an explicit
 /new or /reset.
 """
 
+import pytest
+
 from gateway.config import GatewayConfig, Platform
 from gateway.session import SessionEntry, SessionSource, SessionStore
 
@@ -92,13 +94,65 @@ class TestVanillaBehaviorUnaffected:
     def test_ongoing_session_not_flagged_as_new(self, tmp_path):
         store = _make_store(tmp_path)
         source = _make_source()
-        store.get_or_create_session(source)
+        first = store.get_or_create_session(source)
+        first.is_fresh_reset = False  # the first turn consumed it (_hmwa_open_session)
 
-        # Second message on the same session — updated_at bumps,
-        # is_fresh_reset was never set
+        # Second message on the same session — updated_at bumps, nothing re-arms the flag
         entry = store.get_or_create_session(source)
         assert entry.is_fresh_reset is False
         assert _is_new_session(entry) is False
+
+
+# ---------------------------------------------------------------------------
+# A new route stays new through native admission (hermes-3f1)
+# ---------------------------------------------------------------------------
+
+def _open_session_runner():
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from gateway.run import GatewayRunner
+
+    runner = GatewayRunner.__new__(GatewayRunner)
+    runner.hooks = SimpleNamespace(emit=AsyncMock())
+    runner._clear_conversation_scope = lambda *args, **kwargs: None
+    runner._evict_cached_agent = lambda *args, **kwargs: None
+    return runner
+
+
+class TestNewRouteSurvivesAdmission:
+    """Native admission (``SessionAuthority._reserve_route``) resolves the route before the
+    turn resolves it again with ``touch_activity=True``; the second touch moved ``updated_at``
+    off ``created_at`` and the first turn of every new conversation lost its bound skills."""
+
+    def test_new_route_is_stamped(self, tmp_path):
+        entry = _make_store(tmp_path).get_or_create_session(_make_source())
+        assert entry.is_fresh_reset is True
+
+    @pytest.mark.asyncio
+    async def test_first_turn_after_admission_starts_the_session(self, tmp_path):
+        store = _make_store(tmp_path)
+        source = _make_source()
+        store.get_or_create_session(source)          # admission reserves the route
+        entry = store.get_or_create_session(source)  # the turn resolves it again
+        assert entry.created_at != entry.updated_at
+        runner = _open_session_runner()
+
+        assert await runner._hmwa_open_session(entry, entry.session_key, source) == (False, True)
+        runner.hooks.emit.assert_awaited_once()
+        assert entry.is_fresh_reset is False
+
+        # The next message continues the session: no second injection, no second session:start
+        entry = store.get_or_create_session(source)
+        assert await runner._hmwa_open_session(entry, entry.session_key, source) == (False, False)
+        runner.hooks.emit.assert_awaited_once()
+
+    def test_stamp_survives_restart_between_admission_and_turn(self, tmp_path):
+        store = _make_store(tmp_path)
+        source = _make_source()
+        store.get_or_create_session(source)
+        reloaded = _make_store(tmp_path).get_or_create_session(source)
+        assert reloaded.is_fresh_reset is True
 
 
 # ---------------------------------------------------------------------------

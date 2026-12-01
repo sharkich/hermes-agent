@@ -507,7 +507,9 @@ class SessionEntry:
     auto_reset_reason: Optional[str] = None
     reset_had_activity: bool = False
     prev_session_id: Optional[str] = None  # feeds the continuity note
-    # Explicit /new or /reset triggers topic/channel skill re-injection on the first turn.
+    # The next turn starts a session (topic/channel skill injection, ``session:start``): set on a new
+    # route and by an explicit /new or /reset, consumed by that turn. ``created_at == updated_at``
+    # alone cannot say so: admission resolves the route before the turn touches it again.
     is_fresh_reset: bool = False
     # Historical finalization fence; timers no longer write it.
     expiry_finalized: bool = False
@@ -1060,6 +1062,7 @@ class SessionStore(
             chat_type=source.chat_type, was_auto_reset=decision.reset_reason is not None,
             auto_reset_reason=decision.reset_reason, reset_had_activity=decision.reset_had_activity,
             prev_session_id=decision.prev_session_id, transport_profile=transport_profile_of(source),
+            is_fresh_reset=True,
         )
         create_kwargs = self._session_create_kwargs(
             session_id=session_id, session_key=session_key, origin=source,
