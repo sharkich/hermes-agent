@@ -65,9 +65,10 @@ async def reopen_if_reattached(authority, session_id, ended):
     return ended
 
 
-# Open rows of the ACP surface, by index: the creation label, or a row the gateway relabelled
-# 'local' on a peer refresh (created_source keeps 'acp'). Both branches are index searches
-# (idx_sessions_source, idx_sessions_local_created_started): no scan of state_meta receipts.
+# Open rows of the ACP surface: the creation label, or a row the gateway relabelled 'local' on a
+# peer refresh (created_source keeps 'acp'). Both branches search idx_sessions_source_id by source
+# (the planner has no statistics, so the local branch walks source='local' rows and checks
+# created_source); either way it is bounded by session rows, never by state_meta receipts.
 _ACP_CANDIDATES_SQL = (
     "SELECT id FROM sessions WHERE ended_at IS NULL AND source='acp' "
     "UNION SELECT id FROM sessions WHERE ended_at IS NULL AND source='local' AND created_source='acp'")
