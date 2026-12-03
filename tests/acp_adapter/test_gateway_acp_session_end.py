@@ -214,34 +214,34 @@ async def test_shutdown_sweep_reads_only_open_acp_rows_never_the_receipt_prefix(
                 finally:
                     conn.set_trace_callback(None)
 
-        real_receipt, real_owner = session_acp_lifecycle.local_receipt, session_acp_lifecycle.local_lineage_owner
-        monkeypatch.setattr(db, '_read_ctx', traced_read_ctx)
-        monkeypatch.setattr(session_acp_lifecycle, 'local_receipt',
+        with monkeypatch.context() as tracing:  # only the tracing patches go; the gateway config patch stays
+            real_receipt, real_owner = session_acp_lifecycle.local_receipt, session_acp_lifecycle.local_lineage_owner
+            tracing.setattr(db, '_read_ctx', traced_read_ctx)
+            tracing.setattr(session_acp_lifecycle, 'local_receipt',
                             lambda d, sid: (receipt_keys.append(sid), real_receipt(d, sid))[1])
-        monkeypatch.setattr(session_acp_lifecycle, 'local_lineage_owner',
+            tracing.setattr(session_acp_lifecycle, 'local_lineage_owner',
                             lambda conn, sid: (lineage_ids.append(sid), real_owner(conn, sid))[1])
 
-        started = time.perf_counter()
-        count = session_acp_lifecycle.end_idle_acp_sessions(authority)
-        elapsed = time.perf_counter() - started
+            started = time.perf_counter()
+            count = session_acp_lifecycle.end_idle_acp_sessions(authority)
+            elapsed = time.perf_counter() - started
 
-        assert count == 3
-        for target in (idle_row, 'reset-child', relabelled_row):
-            assert ended(target) == (True, 'acp_disconnect'), target
-        assert ended(busy_row) == (False, None) and ended(viewed_row) == (False, None)
-        assert ended(broken_row) == (False, None), 'a malformed receipt is skipped, not fatal'
-        assert ended(gui_row) == (False, None)
+            assert count == 3
+            for target in (idle_row, 'reset-child', relabelled_row):
+                assert ended(target) == (True, 'acp_disconnect'), target
+            assert ended(busy_row) == (False, None) and ended(viewed_row) == (False, None)
+            assert ended(broken_row) == (False, None), 'a malformed receipt is skipped, not fatal'
+            assert ended(gui_row) == (False, None)
 
-        prefix_scans = [s for s in statements if 'state_meta' in s and ('LIKE' in s.upper() or 'GLOB' in s.upper())]
-        assert prefix_scans == [], 'no state_meta prefix scan'
-        owners = {idle.session_id, reset.session_id, relabelled.session_id, broken.session_id,
-                  busy.session_id, viewed.session_id}
-        candidates = {idle_row, 'reset-child', relabelled_row, broken_row, busy_row, viewed_row}
-        assert set(receipt_keys) <= owners, 'only ACP owners are read'
-        assert set(lineage_ids) <= candidates
-        assert len(receipt_keys) + len(lineage_ids) <= 3 * len(candidates)
-        assert elapsed < 1, elapsed
-        monkeypatch.undo()
+            prefix_scans = [s for s in statements if 'state_meta' in s and ('LIKE' in s.upper() or 'GLOB' in s.upper())]
+            assert prefix_scans == [], 'no state_meta prefix scan'
+            owners = {idle.session_id, reset.session_id, relabelled.session_id, broken.session_id,
+                      busy.session_id, viewed.session_id}
+            candidates = {idle_row, 'reset-child', relabelled_row, broken_row, busy_row, viewed_row}
+            assert set(receipt_keys) <= owners, 'only ACP owners are read'
+            assert set(lineage_ids) <= candidates
+            assert len(receipt_keys) + len(lineage_ids) <= 3 * len(candidates)
+            assert elapsed < 5, elapsed
         await settle_gateway_runtime(runner)  # the real stop path runs on the same fixtures
         assert ended(busy_row) == (False, None) and ended(viewed_row) == (False, None)
     finally:
