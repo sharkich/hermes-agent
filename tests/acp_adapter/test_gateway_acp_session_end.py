@@ -126,3 +126,145 @@ async def test_acp_session_left_mid_turn_ends_once_its_fifo_drains(tmp_path, mon
         assert authority.db.get_session(rows['gui'][1])['ended_at'] is None, 'only ACP sessions end on idle'
     finally:
         store.close_all_db_handles()
+
+
+@pytest.mark.asyncio
+async def test_shutdown_sweep_reads_only_open_acp_rows_never_the_receipt_prefix(tmp_path, monkeypatch):
+    """Stop cost is O(open ACP-surface rows): 25,000 non-ACP receipts are never listed or read (hermes-tru).
+
+    Candidates come from the sessions indexes; a reset child maps to its owner, a row relabelled
+    'local' by a peer refresh (created_source stays 'acp') is still found.
+    """
+    import json
+    import time
+    from contextlib import contextmanager
+    from gateway import run
+    from gateway import session_acp_lifecycle
+    from gateway.config import GatewayConfig
+    from gateway.run_runtime import settle_gateway_runtime
+    from gateway.session import SessionStore
+    from gateway.session_authority import initialize_session_authority
+    from gateway.session_contract import Submission
+    from gateway.session_controls import AuthorityConnection
+    from gateway.session_local import create_local_session
+    from hermes_state_local import POLICY_PREFIX, local_receipt
+    from hermes_state_local_lineage import reset_local_target
+
+    monkeypatch.setattr(run, '_load_gateway_config', lambda: {'platform_toolsets': {'cli': [], 'acp': []}})
+    store = SessionStore(tmp_path / 'sessions', GatewayConfig())
+    runner = SimpleNamespace(session_store=store, _session_db=store._db, adapters={}, _draining=False,
+                             _cached_agent_for=lambda route: None)
+    runner._adapter_for_source = lambda source: runner.adapters.get(source.platform)
+    authority = await initialize_session_authority(runner, profile_id='fixture', instance_id='owner')
+    db = authority.db
+    try:
+        def viewer():
+            return AuthorityConnection(authority, object(), {'user_id': 'human', 'profile_id': 'fixture'})
+
+        first = viewer()
+
+        def create(source, request_id):
+            ref = create_local_session(authority, first.actor, {'request_id': request_id, 'source': source,
+                                                                'cwd': str(tmp_path), 'model': 'frozen', 'toolsets': []})
+            return ref, local_receipt(db, ref.session_id)['entry']['session_id']
+
+        def ended(target):
+            row = db.get_session(target)
+            return row['ended_at'] is not None, row['end_reason']
+
+        bulk = [(f'{POLICY_PREFIX}bulk-{n}', json.dumps({'policy': {'source': 'gui'}, 'entry': {'session_id': f'bulk-{n}'}}))
+                for n in range(25_000)]
+        db._execute_write(lambda conn: conn.executemany('INSERT INTO state_meta(key,value) VALUES(?,?)', bulk))
+
+        idle, idle_row = create('acp', 'idle')
+        _gui, gui_row = create('gui', 'desktop')
+        reset, reset_first = create('acp', 'reset')
+        relabelled, relabelled_row = create('acp', 'relabelled')
+        broken, broken_row = create('acp', 'malformed')
+        busy, busy_row = create('acp', 'busy')
+        viewed, viewed_row = create('acp', 'viewed')
+
+        child = {**local_receipt(db, reset.session_id)['entry'], 'session_id': 'reset-child'}
+        reset_local_target(db, epoch=authority.epoch, parent_session_id=reset_first, entry=child)
+        assert db.get_session(reset_first)['end_reason'] == 'session_reset'
+        stored = db.get_session(relabelled_row)
+        db.record_gateway_session_peer(relabelled_row, source='local', session_key=stored['session_key'],
+                                       chat_id=stored['chat_id'])  # the per-turn peer refresh
+        stored = db.get_session(relabelled_row)
+        assert (stored['source'], stored['created_source']) == ('local', 'acp')
+        db._execute_write(lambda conn: conn.execute('UPDATE state_meta SET value=? WHERE key=?',
+                                                    ('{not json', POLICY_PREFIX + broken.session_id)))
+        for ref in (busy, viewed):
+            reply = await first.dispatch({'id': 1, 'method': 'session.resume', 'params': {'session_id': ref.session_id}})
+            assert 'result' in reply, reply
+        authority._schedule = lambda ref: None
+        await authority.submit(first.actor, Submission('queued', busy, {'text': 'later'}, 'queue'))
+        # Only the busy FIFO keeps its own viewer-less state: drop the busy viewer, keep the viewed one.
+        authority.sessions[busy.session_id].subscribers.clear()
+
+        statements, receipt_keys, lineage_ids = [], [], []
+        real_read_ctx = db._read_ctx
+
+        @contextmanager
+        def traced_read_ctx(*args, **kwargs):
+            with real_read_ctx(*args, **kwargs) as conn:
+                conn.set_trace_callback(statements.append)
+                try:
+                    yield conn
+                finally:
+                    conn.set_trace_callback(None)
+
+        real_receipt, real_owner = session_acp_lifecycle.local_receipt, session_acp_lifecycle.local_lineage_owner
+        monkeypatch.setattr(db, '_read_ctx', traced_read_ctx)
+        monkeypatch.setattr(session_acp_lifecycle, 'local_receipt',
+                            lambda d, sid: (receipt_keys.append(sid), real_receipt(d, sid))[1])
+        monkeypatch.setattr(session_acp_lifecycle, 'local_lineage_owner',
+                            lambda conn, sid: (lineage_ids.append(sid), real_owner(conn, sid))[1])
+
+        started = time.perf_counter()
+        count = session_acp_lifecycle.end_idle_acp_sessions(authority)
+        elapsed = time.perf_counter() - started
+
+        assert count == 3
+        for target in (idle_row, 'reset-child', relabelled_row):
+            assert ended(target) == (True, 'acp_disconnect'), target
+        assert ended(busy_row) == (False, None) and ended(viewed_row) == (False, None)
+        assert ended(broken_row) == (False, None), 'a malformed receipt is skipped, not fatal'
+        assert ended(gui_row) == (False, None)
+
+        prefix_scans = [s for s in statements if 'state_meta' in s and ('LIKE' in s.upper() or 'GLOB' in s.upper())]
+        assert prefix_scans == [], 'no state_meta prefix scan'
+        owners = {idle.session_id, reset.session_id, relabelled.session_id, broken.session_id,
+                  busy.session_id, viewed.session_id}
+        candidates = {idle_row, 'reset-child', relabelled_row, broken_row, busy_row, viewed_row}
+        assert set(receipt_keys) <= owners, 'only ACP owners are read'
+        assert set(lineage_ids) <= candidates
+        assert len(receipt_keys) + len(lineage_ids) <= 3 * len(candidates)
+        assert elapsed < 1, elapsed
+        monkeypatch.undo()
+        await settle_gateway_runtime(runner)  # the real stop path runs on the same fixtures
+        assert ended(busy_row) == (False, None) and ended(viewed_row) == (False, None)
+    finally:
+        store.close_all_db_handles()
+
+
+def test_legacy_bound_acp_target_maps_to_its_owner_when_the_receipt_has_no_lineage():
+    """A bound legacy row keeps its own id and carries the owner as chat_id; its receipt may lack a lineage."""
+    import json
+    import sqlite3
+    from gateway.session_acp_lifecycle import _acp_owner
+    from hermes_state_local import POLICY_PREFIX
+
+    conn = sqlite3.connect(':memory:')
+    conn.execute('CREATE TABLE sessions(id TEXT PRIMARY KEY, chat_id TEXT)')
+    conn.execute('CREATE TABLE state_meta(key TEXT PRIMARY KEY, value TEXT)')
+    conn.executemany('INSERT INTO sessions VALUES(?,?)', [
+        ('legacy-row', 'owner'), ('stray', 'owner'), ('plain', 'plain'), ('orphan', 'nobody'), ('nochat', None)])
+    conn.execute('INSERT INTO state_meta VALUES(?,?)',
+                 (POLICY_PREFIX + 'owner', json.dumps({'entry': {'session_id': 'legacy-row'}})))
+    assert _acp_owner(conn, 'legacy-row') == 'owner'
+    assert _acp_owner(conn, 'stray') == 'stray', 'the owner receipt names another row'
+    assert _acp_owner(conn, 'plain') == 'plain'
+    assert _acp_owner(conn, 'orphan') == 'orphan', 'no receipt under chat_id'
+    assert _acp_owner(conn, 'nochat') == 'nochat'
+    assert _acp_owner(conn, 'missing') == 'missing'
