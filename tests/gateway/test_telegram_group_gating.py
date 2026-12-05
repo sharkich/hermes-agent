@@ -1,5 +1,6 @@
 import asyncio
 import json
+import logging
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -1016,8 +1017,6 @@ def test_sibling_bot_explicit_mention_still_dispatches_and_is_not_observed():
 
 # --- dropped group messages are logged (reason + chat id, never content) ---------------------------
 
-import logging
-
 _ADAPTER_LOGGER = "plugins.platforms.telegram.adapter"
 _SECRET_TEXT = "uniq-text-7f3a"
 _SECRET_CAPTION = "uniq-caption-9c1d"
@@ -1110,6 +1109,7 @@ def test_drop_line_carries_no_message_content_or_secrets(caplog):
         asyncio.run(adapter._handle_text_message(update, SimpleNamespace()))
 
     assert len(_drop_lines(caplog)) == 1
+    assert "user=" not in caplog.text and "from=" not in caplog.text
     for secret in (_SECRET_TEXT, _SECRET_CAPTION, _SECRET_TOKEN, "424242", "Alice"):
         assert secret not in caplog.text
 
@@ -1192,3 +1192,111 @@ def test_privacy_mode_warning_at_connect(can_read_all, expected, caplog):
 
     warnings = [r for r in caplog.records if "privacy mode" in r.getMessage()]
     assert len(warnings) == expected
+
+
+def test_lru_eviction_flushes_pending_suppressed_count(caplog):
+    adapter = _make_adapter(require_mention=True)
+    adapter._group_drop_clock = lambda: 1000.0
+    cap = adapter._GROUP_DROP_LOG_MAX_KEYS
+    hot = _group_message("hello", chat_id=-5000)
+
+    with caplog.at_level(logging.INFO, logger=_ADAPTER_LOGGER):
+        for _ in range(4):  # first line + 3 suppressed
+            adapter._log_group_drop(hot)
+        for i in range(cap - 1):  # fills the map; hot is now the oldest
+            adapter._log_group_drop(_group_message("hello", chat_id=-6000 - i))
+        adapter._log_group_drop(hot)  # hit: hot becomes most recently used (LRU, not insertion order)
+        adapter._log_group_drop(_group_message("hello", chat_id=-9000))  # evicts the oldest non-hot key
+        assert ("-5000", None, "mention_required") in adapter._group_drop_seen
+        # Evicting a key with a pending count flushes it first.
+        adapter._log_group_drop(_group_message("hello", chat_id=-9001))  # evicts -6001 (no pending)
+        pending = _group_message("hello", chat_id=-6500)
+        for _ in range(3):
+            adapter._log_group_drop(pending)
+        for i in range(cap):  # push `pending` out as the oldest
+            adapter._log_group_drop(_group_message("hello", chat_id=-10000 - i))
+
+    assert any("chat=-6500 " in l and l.endswith("suppressed=2") for l in _drop_lines(caplog))
+
+
+def test_sweep_reports_trailing_suppressed_count_after_burst(caplog):
+    adapter = _make_adapter(require_mention=True)
+    clock = [1000.0]
+    adapter._group_drop_clock = lambda: clock[0]
+
+    with caplog.at_level(logging.INFO, logger=_ADAPTER_LOGGER):
+        for _ in range(4):
+            adapter._log_group_drop(_group_message("hello", chat_id=-100))
+        assert len(_drop_lines(caplog)) == 1
+        clock[0] += 301
+        adapter._log_group_drop(_group_message("hello", chat_id=-200))  # other key; sweep flushes -100
+
+    lines = _drop_lines(caplog)
+    assert len(lines) == 3
+    assert "chat=-100 " in lines[1] and lines[1].endswith("suppressed=3")
+    assert "chat=-200 " in lines[2] and "suppressed" not in lines[2]
+    clock[0] += 301
+    with caplog.at_level(logging.INFO, logger=_ADAPTER_LOGGER):
+        adapter._log_group_drop(_group_message("hello", chat_id=-200))
+    assert len(_drop_lines(caplog)) == 4  # count was reset by the sweep: no repeat of suppressed=3
+
+
+def test_recompute_matches_gate_for_non_numeric_thread_and_never_goes_silent(caplog):
+    adapter = _make_adapter(require_mention=True, ignored_threads=[7])
+    msg = _group_message("hello", thread_id="abc")
+    with caplog.at_level(logging.INFO, logger=_ADAPTER_LOGGER):
+        assert adapter._should_process_message(msg) is False
+        adapter._log_group_drop(msg)
+    assert "reason=mention_required" in _drop_lines(caplog)[0]  # same reason the gate used
+    assert len([r for r in caplog.records if "non-numeric" in r.getMessage()]) == 1  # warned once, by the gate
+
+    caplog.clear()
+    passing = _make_adapter(require_mention=False)
+    with caplog.at_level(logging.INFO, logger=_ADAPTER_LOGGER):
+        passing._log_group_drop(_group_message("hello"))
+    assert "reason=unknown" in _drop_lines(caplog)[0]
+
+
+def test_privacy_check_failure_never_raises(caplog):
+    adapter = _make_adapter()
+
+    class _Boom:
+        @property
+        def can_read_all_group_messages(self):
+            raise RuntimeError("boom")
+
+    adapter._bot = _Boom()
+    adapter._warn_if_privacy_mode()  # must not raise
+
+
+@pytest.mark.asyncio
+async def test_connect_calls_privacy_helper_exactly_once(monkeypatch):
+    import plugins.platforms.telegram.adapter as tg_adapter
+    from unittest.mock import MagicMock
+
+    adapter = _make_adapter()
+    adapter.config.token = "test-token"
+    monkeypatch.delenv("TELEGRAM_WEBHOOK_URL", raising=False)
+    chainable = MagicMock()
+    for name in ("token", "application_class", "base_url", "base_file_url", "local_mode",
+                 "request", "get_updates_request", "concurrent_updates"):
+        getattr(chainable, name).return_value = chainable
+    chainable.build.return_value = SimpleNamespace(
+        bot=SimpleNamespace(id=999, username="hermes_bot", can_read_all_group_messages=False),
+        start=AsyncMock(),
+    )
+    monkeypatch.setattr(tg_adapter, "Application", MagicMock(builder=MagicMock(return_value=chainable)))
+    monkeypatch.setattr(adapter, "_acquire_platform_lock", lambda *a, **k: True)
+    for name in ("_build_ptb_requests",):
+        monkeypatch.setattr(adapter, name, AsyncMock(return_value=(None, None)))
+    for name in ("_initialize_app_with_retries", "_start_polling_mode"):
+        monkeypatch.setattr(adapter, name, AsyncMock())
+    for name in ("_wire_plugin_handlers", "_register_handlers", "_mark_connected", "_restart_task_attr",
+                 "_start_post_connect_housekeeping"):
+        monkeypatch.setattr(adapter, name, Mock())
+    adapter._polling_heartbeat_loop = Mock(return_value=None)
+    helper = Mock()
+    monkeypatch.setattr(adapter, "_warn_if_privacy_mode", helper)
+
+    assert await adapter.connect() is True
+    helper.assert_called_once_with()

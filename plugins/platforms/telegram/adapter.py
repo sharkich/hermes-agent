@@ -6149,12 +6149,15 @@ class TelegramAdapter(TelegramHeldInboundMixin, TelegramTopicRoutingMixin, BaseP
     def _warn_if_privacy_mode(self) -> None:
         """PTB's initialize() cached getMe(): with privacy mode on, Telegram never delivers unaddressed group
         messages, so no drop line can exist for them; say so once instead."""
-        if getattr(self._bot, "can_read_all_group_messages", None) is False:
-            logger.warning(
-                "[%s] Telegram privacy mode is on (can_read_all_group_messages=False): unaddressed group "
-                "messages are not delivered to the bot unless it is a group admin", self.name)
+        try:
+            if getattr(self._bot, "can_read_all_group_messages", None) is False:
+                logger.warning(
+                    "[%s] Telegram privacy mode is on (can_read_all_group_messages=False): unaddressed group "
+                    "messages are not delivered to the bot unless it is a group admin", self.name)
+        except Exception:  # advisory only: must never fail connect()
+            logger.debug("[%s] Telegram privacy-mode check failed", self.name, exc_info=True)
 
-    def _topic_gate_reason(self, thread_id, *, warn_non_numeric: bool) -> Optional[str]:
+    def _topic_gate_reason(self, thread_id, *, warn_non_numeric: bool, quiet: bool = False) -> Optional[str]:
         """``allowed_topics`` / ``ignored_threads`` gates; the drop reason, or None when undecided."""
         allowed_topics = self._telegram_allowed_topics()
         if allowed_topics and self._topic_id_or_general(thread_id) not in allowed_topics:
@@ -6166,7 +6169,8 @@ class TelegramAdapter(TelegramHeldInboundMixin, TelegramTopicRoutingMixin, BaseP
             except (TypeError, ValueError):
                 if not warn_non_numeric:
                     return "thread_ignored"
-                logger.warning("[%s] Ignoring non-numeric Telegram message_thread_id: %r", self.name, thread_id)
+                if not quiet:
+                    logger.warning("[%s] Ignoring non-numeric Telegram message_thread_id: %r", self.name, thread_id)
         return None
 
     def _topic_gates_pass(self, thread_id, *, warn_non_numeric: bool) -> Optional[bool]:
@@ -6423,7 +6427,7 @@ class TelegramAdapter(TelegramHeldInboundMixin, TelegramTopicRoutingMixin, BaseP
     # Own echo is dropped like any other message but is not a group drop worth a log line.
     _OWN_MESSAGE_DROP = "own_message"
 
-    def _group_drop_reason(self, message: Message, *, warn_non_numeric: bool = True) -> Optional[str]:
+    def _group_drop_reason(self, message: Message, *, quiet: bool = False) -> Optional[str]:
         """Telegram group trigger rules: DMs unrestricted; group messages pass ``allowed_chats`` (hard gate; only
         the ``guest_mode`` @mention bypass crosses it) and then any of free_response chat/topic, ``require_mention``
         off, reply to the bot, @mention (incl. ``/cmd@botname``), or a wake-word match. None = process; otherwise
@@ -6440,7 +6444,7 @@ class TelegramAdapter(TelegramHeldInboundMixin, TelegramTopicRoutingMixin, BaseP
         if not self._is_group_chat(message):
             return None
         thread_id = self._effective_message_thread_id(message)
-        topic_reason = self._topic_gate_reason(thread_id, warn_non_numeric=warn_non_numeric)
+        topic_reason = self._topic_gate_reason(thread_id, warn_non_numeric=True, quiet=quiet)
         if topic_reason:
             return topic_reason
         chat_id_str = self._chat_id_str(message)
@@ -6465,38 +6469,56 @@ class TelegramAdapter(TelegramHeldInboundMixin, TelegramTopicRoutingMixin, BaseP
         return None if self._message_matches_mention_patterns(message) else "mention_required"
 
     # Flood guard for _log_group_drop: per (chat, thread, reason) the first drop is logged, then at most one
-    # line per interval carrying the suppressed count; the key map is capped, oldest evicted.
+    # line per interval carrying the suppressed count; the key map is a capped LRU.
     _GROUP_DROP_LOG_INTERVAL_SECONDS = 300.0
     _GROUP_DROP_LOG_MAX_KEYS = 256
     _group_drop_clock = staticmethod(time.monotonic)
 
+    def _emit_group_drop_line(self, key, suppressed: int) -> None:
+        chat_id, thread_id, reason = key
+        logger.info(
+            "[%s] Telegram group message dropped: reason=%s chat=%s thread=%s%s",
+            self.name, reason, chat_id, thread_id or "-", f" suppressed={suppressed}" if suppressed else "")
+
     def _log_group_drop(self, message: Message) -> None:
         """One INFO line for a group message the gate dropped: reason, chat and thread only. Never the
-        sender, text, caption, entities or token. Silent for DMs, own echoes and messages that pass."""
-        reason = self._group_drop_reason(message, warn_non_numeric=False)
-        if reason is None or reason == self._OWN_MESSAGE_DROP:
+        sender, text, caption, entities or token. Silent for DMs and own echoes.
+
+        Throttle: the first drop per (chat, thread, reason) is logged, later ones are counted and flushed as
+        ``suppressed=N`` on the next line for that key after the interval. Every call first sweeps the map
+        (at most 256 keys) and writes the pending count of each key idle past the interval, so a burst
+        followed by silence is still reported by the next drop of any key. LRU eviction also flushes a
+        pending count. A count still pending at shutdown is lost."""
+        # Same gate semantics as the caller's _should_process_message; only the duplicate warning is muted.
+        reason = self._group_drop_reason(message, quiet=True)
+        if reason == self._OWN_MESSAGE_DROP:
             return
-        chat_id = self._chat_id_str(message)
-        thread_id = self._effective_message_thread_id(message)
-        key = (chat_id, thread_id, reason)
+        if reason is None:  # caller saw a drop but the recompute passes: never swallow it silently
+            reason = "unknown"
+        key = (self._chat_id_str(message), self._effective_message_thread_id(message), reason)
         seen = getattr(self, "_group_drop_seen", None)
         if seen is None:
             seen = self._group_drop_seen = {}  # key -> [last logged monotonic, suppressed since]
         now = self._group_drop_clock()
-        entry = seen.get(key)
+        for other, state in seen.items():
+            if other != key and state[1] and now - state[0] >= self._GROUP_DROP_LOG_INTERVAL_SECONDS:
+                self._emit_group_drop_line(other, state[1])
+                state[0], state[1] = now, 0
+        entry = seen.pop(key, None)  # re-inserted below: most recently used goes last
         if entry is None:
             if len(seen) >= self._GROUP_DROP_LOG_MAX_KEYS:
-                del seen[next(iter(seen))]
+                oldest = next(iter(seen))
+                evicted = seen.pop(oldest)
+                if evicted[1]:
+                    self._emit_group_drop_line(oldest, evicted[1])
             seen[key] = [now, 0]
-            suppressed = 0
+            self._emit_group_drop_line(key, 0)
         elif now - entry[0] < self._GROUP_DROP_LOG_INTERVAL_SECONDS:
             entry[1] += 1
-            return
+            seen[key] = entry
         else:
-            suppressed, entry[0], entry[1] = entry[1], now, 0
-        logger.info(
-            "[%s] Telegram group message dropped: reason=%s chat=%s thread=%s%s",
-            self.name, reason, chat_id, thread_id or "-", f" suppressed={suppressed}" if suppressed else "")
+            seen[key] = [now, 0]
+            self._emit_group_drop_line(key, entry[1])
 
     async def _ensure_forum_commands(self, message) -> None:
         """Lazy-register bot commands for forum supergroups (topics don't inherit AllGroupChats scope;
