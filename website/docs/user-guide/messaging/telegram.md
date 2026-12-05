@@ -1060,6 +1060,25 @@ platforms:
 To find a topic's `thread_id`, open the topic in Telegram Web or Desktop and look at the URL: `https://t.me/c/1234567890/5` — the last number (`5`) is the `thread_id`. The `chat_id` for supergroups is the group ID prefixed with `-100` (e.g., group `1234567890` becomes `-1001234567890`).
 :::
 
+### Group-wide skill binding
+
+New forum topics get new `thread_id` values, so `group_topics` cannot bind a skill to topics that do not exist yet. To bind skills to a whole group, use `channel_skill_bindings` (same format as Discord and Slack), keyed by the group's `chat_id`:
+
+```yaml
+telegram:
+  channel_skill_bindings:
+    - id: "-1001234567890"            # Group chat_id; a string or a number
+      skills: [software-development, github/github-workflow]
+    - id: "-1009876543210"
+      skill: arxiv                    # a single skill also works
+```
+
+- Every topic of the group (new topics, General) and a group without topics auto-loads these skills when a new session starts.
+- A `group_topics` topic with its own `skill` **replaces** the group skills (no merge). A topic listed in `group_topics` without a `skill` still gets the group skills.
+- Only the `chat_id` is matched. A topic `thread_id` is never a binding key, because topic ids repeat across groups.
+- DMs and channels ignore `channel_skill_bindings`.
+- Skills load only on a new session. With `observe_unmentioned_group_messages` on, an observed message can open the topic's shared session before the first addressed message, so the skills may not load (the same holds for `group_topics` skills).
+
 ## Recent Bot API Features
 
 - **Bot API 9.4 (Feb 2026):** Private Chat Topics — bots can create forum topics in 1-on-1 DM chats via `createForumTopic`. Hermes uses this for two distinct features: operator-curated [Private Chat Topics](#private-chat-topics-bot-api-94) (config-driven, fixed topic list) and user-driven [Multi-session DM mode](#multi-session-dm-mode-topic) (activated by `/topic`, unlimited user-created topics).
