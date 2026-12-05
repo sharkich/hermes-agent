@@ -3242,6 +3242,7 @@ class TelegramAdapter(TelegramHeldInboundMixin, TelegramTopicRoutingMixin, BaseP
             # webhook mode gets a low-frequency refresh loop (else a BotFather rename breaks routing).
             self._note_bot_username(getattr(self._bot, "username", None))
             self._bot_identity_checked_at = time.monotonic()
+            self._warn_if_privacy_mode()
             if self._webhook_mode:
                 self._restart_task_attr("_bot_identity_refresh_task", self._bot_identity_refresh_loop())
             # Command menu / DM topics / status indicator can stall for some tokens: defer to a cancellable
@@ -6145,20 +6146,32 @@ class TelegramAdapter(TelegramHeldInboundMixin, TelegramTopicRoutingMixin, BaseP
         cleaned = re.sub(rf"(?i)@{re.escape(bot_username)}\b[,:\-]*\s*", "", text).strip()
         return cleaned or text
 
-    def _topic_gates_pass(self, thread_id, *, warn_non_numeric: bool) -> Optional[bool]:
-        """``allowed_topics`` / ``ignored_threads`` gates; False = blocked, None = undecided."""
+    def _warn_if_privacy_mode(self) -> None:
+        """PTB's initialize() cached getMe(): with privacy mode on, Telegram never delivers unaddressed group
+        messages, so no drop line can exist for them; say so once instead."""
+        if getattr(self._bot, "can_read_all_group_messages", None) is False:
+            logger.warning(
+                "[%s] Telegram privacy mode is on (can_read_all_group_messages=False): unaddressed group "
+                "messages are not delivered to the bot unless it is a group admin", self.name)
+
+    def _topic_gate_reason(self, thread_id, *, warn_non_numeric: bool) -> Optional[str]:
+        """``allowed_topics`` / ``ignored_threads`` gates; the drop reason, or None when undecided."""
         allowed_topics = self._telegram_allowed_topics()
         if allowed_topics and self._topic_id_or_general(thread_id) not in allowed_topics:
-            return False
+            return "topic_not_allowed"
         if thread_id is not None:
             try:
                 if int(thread_id) in self._telegram_ignored_threads():
-                    return False
+                    return "thread_ignored"
             except (TypeError, ValueError):
                 if not warn_non_numeric:
-                    return False
+                    return "thread_ignored"
                 logger.warning("[%s] Ignoring non-numeric Telegram message_thread_id: %r", self.name, thread_id)
         return None
+
+    def _topic_gates_pass(self, thread_id, *, warn_non_numeric: bool) -> Optional[bool]:
+        """``allowed_topics`` / ``ignored_threads`` gates; False = blocked, None = undecided."""
+        return False if self._topic_gate_reason(thread_id, warn_non_numeric=warn_non_numeric) else None
 
     def _bot_sender_suppressed(self, message: Message) -> bool:
         """True when ``bots_require_mention`` vetoes this other-bot message: another bot must
@@ -6404,9 +6417,17 @@ class TelegramAdapter(TelegramHeldInboundMixin, TelegramTopicRoutingMixin, BaseP
         return bot_id is None or sender_id is None or sender_id != bot_id
 
     def _should_process_message(self, message: Message, *, is_command: bool = False) -> bool:
-        """Apply Telegram group trigger rules: DMs unrestricted; group messages pass ``allowed_chats`` (hard gate; only
+        """Apply Telegram group trigger rules (see ``_group_drop_reason``); True = process."""
+        return self._group_drop_reason(message) is None
+
+    # Own echo is dropped like any other message but is not a group drop worth a log line.
+    _OWN_MESSAGE_DROP = "own_message"
+
+    def _group_drop_reason(self, message: Message, *, warn_non_numeric: bool = True) -> Optional[str]:
+        """Telegram group trigger rules: DMs unrestricted; group messages pass ``allowed_chats`` (hard gate; only
         the ``guest_mode`` @mention bypass crosses it) and then any of free_response chat/topic, ``require_mention``
-        off, reply to the bot, @mention (incl. ``/cmd@botname``), or a wake-word match."""
+        off, reply to the bot, @mention (incl. ``/cmd@botname``), or a wake-word match. None = process; otherwise
+        the reason the message is dropped."""
         # Learn the live handle BEFORE any mention gate routes on it, then drop our own echoed messages.
         # Filter out the bot's own messages (returned by getUpdates in some environments like
         # groups/supergroups where the bot can see its own messages). Without this, outbound messages are
@@ -6415,32 +6436,67 @@ class TelegramAdapter(TelegramHeldInboundMixin, TelegramTopicRoutingMixin, BaseP
         # addressed to some other bot.
         self._observe_bot_identity_from_message(message)
         if self._is_own_message(message):
-            return False
+            return self._OWN_MESSAGE_DROP
         if not self._is_group_chat(message):
-            return True
+            return None
         thread_id = self._effective_message_thread_id(message)
-        if self._topic_gates_pass(thread_id, warn_non_numeric=True) is False:
-            return False
+        topic_reason = self._topic_gate_reason(thread_id, warn_non_numeric=warn_non_numeric)
+        if topic_reason:
+            return topic_reason
         chat_id_str = self._chat_id_str(message)
         if self._telegram_exclusive_bot_mentions() and self._explicit_bot_mentions_exclude_self(message):
-            return False
+            return "other_bot_addressed"
         # Resolve once; _message_mentions_bot is not re-called below in guest mode.
         guest_mention = self._is_guest_mention(message)
         # allowed_chats whitelist: outside chats pass only via the guest-mode explicit mention.
         allowed = self._telegram_allowed_chats()
         if allowed and chat_id_str not in allowed:
-            return guest_mention
+            return None if guest_mention else "chat_not_allowed"
         if guest_mention or chat_id_str in self._telegram_free_response_chats() or self._telegram_is_free_response_topic(message):
-            return True
+            return None
         # Bot-to-bot loop breaker: another bot must explicitly @mention us; its quote-reply or
         # plain chatter does not count (two bots answering each other's replies never stop otherwise).
         if self._bot_sender_suppressed(message):
-            return False
+            return "bot_not_mentioned"
         if not self._telegram_require_mention() or self._is_reply_to_bot(message):
-            return True
+            return None
         if not self._telegram_guest_mode() and self._message_mentions_bot(message):
-            return True
-        return self._message_matches_mention_patterns(message)
+            return None
+        return None if self._message_matches_mention_patterns(message) else "mention_required"
+
+    # Flood guard for _log_group_drop: per (chat, thread, reason) the first drop is logged, then at most one
+    # line per interval carrying the suppressed count; the key map is capped, oldest evicted.
+    _GROUP_DROP_LOG_INTERVAL_SECONDS = 300.0
+    _GROUP_DROP_LOG_MAX_KEYS = 256
+    _group_drop_clock = staticmethod(time.monotonic)
+
+    def _log_group_drop(self, message: Message) -> None:
+        """One INFO line for a group message the gate dropped: reason, chat and thread only. Never the
+        sender, text, caption, entities or token. Silent for DMs, own echoes and messages that pass."""
+        reason = self._group_drop_reason(message, warn_non_numeric=False)
+        if reason is None or reason == self._OWN_MESSAGE_DROP:
+            return
+        chat_id = self._chat_id_str(message)
+        thread_id = self._effective_message_thread_id(message)
+        key = (chat_id, thread_id, reason)
+        seen = getattr(self, "_group_drop_seen", None)
+        if seen is None:
+            seen = self._group_drop_seen = {}  # key -> [last logged monotonic, suppressed since]
+        now = self._group_drop_clock()
+        entry = seen.get(key)
+        if entry is None:
+            if len(seen) >= self._GROUP_DROP_LOG_MAX_KEYS:
+                del seen[next(iter(seen))]
+            seen[key] = [now, 0]
+            suppressed = 0
+        elif now - entry[0] < self._GROUP_DROP_LOG_INTERVAL_SECONDS:
+            entry[1] += 1
+            return
+        else:
+            suppressed, entry[0], entry[1] = entry[1], now, 0
+        logger.info(
+            "[%s] Telegram group message dropped: reason=%s chat=%s thread=%s%s",
+            self.name, reason, chat_id, thread_id or "-", f" suppressed={suppressed}" if suppressed else "")
 
     async def _ensure_forum_commands(self, message) -> None:
         """Lazy-register bot commands for forum supergroups (topics don't inherit AllGroupChats scope;
@@ -6479,6 +6535,8 @@ class TelegramAdapter(TelegramHeldInboundMixin, TelegramTopicRoutingMixin, BaseP
             return True
         if self._should_observe_unmentioned_group_message(msg):
             self._observe_unmentioned_group_message(msg, msg_type, update_id=update.update_id)
+        else:
+            self._log_group_drop(msg)
         return False
 
     async def _build_triggered_event(self, msg, update, msg_type: MessageType) -> MessageEvent:
@@ -6510,6 +6568,7 @@ class TelegramAdapter(TelegramHeldInboundMixin, TelegramTopicRoutingMixin, BaseP
         if not msg or not msg.text:
             return
         if not self._should_process_message(msg, is_command=True):
+            self._log_group_drop(msg)
             return
         if not self._is_user_authorized_from_message(msg):
             self._log_blocked_user(msg)
@@ -6828,6 +6887,8 @@ class TelegramAdapter(TelegramHeldInboundMixin, TelegramTopicRoutingMixin, BaseP
                     _event.text = self._clean_bot_trigger_text(expand_link_entities(msg))
                 await self._cache_observed_media(msg, _event)
                 self._observe_unmentioned_group_message(msg, _event.message_type, update_id=update.update_id, event=_event)
+            else:
+                self._log_group_drop(msg)
             return
         event = self._build_message_event(msg, self._media_message_type(msg), update_id=update.update_id)
         if msg.caption:

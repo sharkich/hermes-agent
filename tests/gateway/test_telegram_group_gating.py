@@ -1012,3 +1012,183 @@ def test_sibling_bot_explicit_mention_still_dispatches_and_is_not_observed():
     human = _group_message("hermes, hello")
     assert adapter._should_process_message(human) is True
     assert adapter._should_observe_unmentioned_group_message(human) is False
+
+
+# --- dropped group messages are logged (reason + chat id, never content) ---------------------------
+
+import logging
+
+_ADAPTER_LOGGER = "plugins.platforms.telegram.adapter"
+_SECRET_TEXT = "uniq-text-7f3a"
+_SECRET_CAPTION = "uniq-caption-9c1d"
+_SECRET_TOKEN = "123456789:AAFakeTokenValue_abcdefghijklmnopqrstuvwxyz"
+
+
+def _drop_lines(caplog):
+    return [r.getMessage() for r in caplog.records if "group message dropped" in r.getMessage()]
+
+
+def _drop_case(reason):
+    """(adapter, message) pair that the gate drops for exactly ``reason``."""
+    if reason == "topic_not_allowed":
+        return (
+            _make_adapter(require_mention=False, allowed_chats=["-100"], allowed_topics=["8"]),
+            _group_message("hello", thread_id=11),
+        )
+    if reason == "thread_ignored":
+        return (
+            _make_adapter(require_mention=False, ignored_threads=[11]),
+            _group_message("hello", thread_id=11),
+        )
+    if reason == "other_bot_addressed":
+        text = "hi @other_bot"
+        return (
+            _make_adapter(require_mention=False, exclusive_bot_mentions=True),
+            _group_message(text, entities=[_mention_entity(text, "@other_bot")]),
+        )
+    if reason == "chat_not_allowed":
+        return _make_adapter(require_mention=False, allowed_chats=["-999"]), _group_message("hello")
+    if reason == "mention_required":
+        return _make_adapter(require_mention=True), _group_message("hello")
+    if reason == "bot_not_mentioned":
+        return (
+            _make_adapter(require_mention=True, bots_require_mention=True),
+            _bot_sender_message("auto-reply", reply_to_bot=True),
+        )
+    raise AssertionError(reason)
+
+
+_DROP_REASONS = [
+    "topic_not_allowed",
+    "thread_ignored",
+    "other_bot_addressed",
+    "chat_not_allowed",
+    "mention_required",
+    "bot_not_mentioned",
+]
+
+
+@pytest.mark.parametrize("reason", _DROP_REASONS)
+def test_dropped_group_message_logs_one_line_with_reason_and_chat(reason, caplog):
+    adapter, msg = _drop_case(reason)
+    update = SimpleNamespace(update_id=1, message=msg, effective_message=None)
+
+    with caplog.at_level(logging.INFO, logger=_ADAPTER_LOGGER):
+        asyncio.run(adapter._handle_text_message(update, SimpleNamespace()))
+
+    lines = _drop_lines(caplog)
+    assert len(lines) == 1
+    assert f"reason={reason}" in lines[0]
+    assert "chat=-100" in lines[0]
+    assert adapter._should_process_message(msg) is False
+
+
+def test_dropped_command_and_media_log_one_line_each(caplog):
+    adapter = _make_adapter(require_mention=True)
+    cmd = _group_message("/status")
+    media = _group_message(None, chat_id=-200, caption="look")
+    media.photo, media.sticker = [SimpleNamespace(file_id="x")], None
+
+    with caplog.at_level(logging.INFO, logger=_ADAPTER_LOGGER):
+        asyncio.run(adapter._handle_command(SimpleNamespace(update_id=1, message=cmd, effective_message=None), None))
+        asyncio.run(adapter._handle_media_message(SimpleNamespace(update_id=2, message=media), None))
+
+    lines = _drop_lines(caplog)
+    assert len(lines) == 2
+    assert all("reason=mention_required" in line for line in lines)
+
+
+def test_drop_line_carries_no_message_content_or_secrets(caplog):
+    adapter = _make_adapter(require_mention=True)
+    msg = _group_message(
+        f"{_SECRET_TEXT} {_SECRET_TOKEN}", caption=_SECRET_CAPTION, entities=[_mention_entity("x @other_bot", "@other_bot")]
+    )
+    msg.from_user.id = 424242
+    update = SimpleNamespace(update_id=1, message=msg, effective_message=None)
+
+    with caplog.at_level(logging.DEBUG, logger=_ADAPTER_LOGGER):
+        asyncio.run(adapter._handle_text_message(update, SimpleNamespace()))
+
+    assert len(_drop_lines(caplog)) == 1
+    for secret in (_SECRET_TEXT, _SECRET_CAPTION, _SECRET_TOKEN, "424242", "Alice"):
+        assert secret not in caplog.text
+
+
+def test_non_drops_produce_no_drop_line(caplog):
+    # observed: stored as context, already logged elsewhere
+    observer = _make_adapter(
+        require_mention=True,
+        allowed_chats=["-100"],
+        group_allowed_chats=["-100"],
+        observe_unmentioned_group_messages=True,
+    )
+    observer._session_store = _FakeSessionStore()
+    plain = _make_adapter(require_mention=True)
+    own = _group_message("echo", from_user_id=999)
+    dm = _dm_message("hello")
+    stranger = _make_adapter(require_mention=True)
+    stranger._is_user_authorized_from_message = lambda _msg: False
+
+    def upd(m):
+        return SimpleNamespace(update_id=1, message=m, effective_message=None)
+
+    with caplog.at_level(logging.INFO, logger=_ADAPTER_LOGGER):
+        asyncio.run(observer._handle_text_message(upd(_group_message("chatter")), SimpleNamespace()))
+        asyncio.run(plain._handle_text_message(upd(own), SimpleNamespace()))
+        asyncio.run(plain._handle_text_message(upd(dm), SimpleNamespace()))
+        asyncio.run(stranger._handle_text_message(upd(_group_message("hello")), SimpleNamespace()))
+
+    assert _drop_lines(caplog) == []
+
+
+def test_drop_log_is_throttled_per_chat_thread_reason(caplog):
+    adapter = _make_adapter(require_mention=True)
+    clock = [1000.0]
+    adapter._group_drop_clock = lambda: clock[0]
+    msg = _group_message("hello")
+    other_chat = _group_message("hello", chat_id=-200)
+
+    with caplog.at_level(logging.INFO, logger=_ADAPTER_LOGGER):
+        for _ in range(5):
+            adapter._log_group_drop(msg)
+        adapter._log_group_drop(other_chat)  # distinct key: its own first line
+        assert len(_drop_lines(caplog)) == 2
+        clock[0] += 299
+        adapter._log_group_drop(msg)
+        assert len(_drop_lines(caplog)) == 2
+        clock[0] += 2
+        adapter._log_group_drop(msg)
+
+    lines = _drop_lines(caplog)
+    assert len(lines) == 3
+    assert "suppressed" not in lines[0]
+    assert lines[2].endswith("suppressed=5")
+
+
+def test_drop_log_key_map_is_capped_and_evicts_oldest(caplog):
+    adapter = _make_adapter(require_mention=True)
+    adapter._group_drop_clock = lambda: 1000.0
+    cap = adapter._GROUP_DROP_LOG_MAX_KEYS
+
+    with caplog.at_level(logging.INFO, logger=_ADAPTER_LOGGER):
+        for i in range(cap + 10):
+            adapter._log_group_drop(_group_message("hello", chat_id=-1000 - i))
+        assert len(adapter._group_drop_seen) == cap
+        assert ("-1000", None, "mention_required") not in adapter._group_drop_seen
+        assert (f"{-1000 - cap - 9}", None, "mention_required") in adapter._group_drop_seen
+        before = len(_drop_lines(caplog))
+        adapter._log_group_drop(_group_message("hello", chat_id=-1000))  # evicted: logs as first again
+
+    assert len(_drop_lines(caplog)) == before + 1
+
+
+@pytest.mark.parametrize("can_read_all, expected", [(False, 1), (True, 0), (None, 0)])
+def test_privacy_mode_warning_at_connect(can_read_all, expected, caplog):
+    adapter = _make_adapter()
+    adapter._bot = SimpleNamespace(id=999, username="hermes_bot", can_read_all_group_messages=can_read_all)
+
+    with caplog.at_level(logging.WARNING, logger=_ADAPTER_LOGGER):
+        adapter._warn_if_privacy_mode()
+
+    warnings = [r for r in caplog.records if "privacy mode" in r.getMessage()]
+    assert len(warnings) == expected
