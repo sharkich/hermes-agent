@@ -8,6 +8,8 @@ import pytest
 
 from gateway.config import Platform, PlatformConfig, load_gateway_config
 from gateway.platforms.event import MessageType
+# Keep this helper import BEFORE the adapter import: it installs the shared telegram mock and
+# re-imports the adapter, so importing the adapter first would bind a stale class.
 from tests.gateway.test_dm_topics import _ChatType, _make_mock_message
 from plugins.platforms.telegram.adapter import TelegramAdapter
 
@@ -52,11 +54,19 @@ def test_group_without_topics_gets_group_skills():
     assert _event(adapter, msg).auto_skill == ["projects/cml"]
 
 
-def test_topic_skill_replaces_group_skills():
+@pytest.mark.parametrize("topic_skill", ["devops", ["devops", "github/github-workflow"]], ids=["str", "list"])
+def test_topic_skill_replaces_group_skills(topic_skill):
     adapter = _adapter(
         [{"id": str(GROUP), "skills": ["projects/poker-ai"]}],
-        group_topics=[{"chat_id": GROUP, "topics": [{"name": "Ops", "thread_id": 7, "skill": "devops"}]}])
-    assert _event(adapter, _forum_msg(thread_id=7)).auto_skill == "devops"
+        group_topics=[{"chat_id": GROUP, "topics": [{"name": "Ops", "thread_id": 7, "skill": topic_skill}]}])
+    assert _event(adapter, _forum_msg(thread_id=7)).auto_skill == topic_skill
+
+
+def test_empty_topic_skill_falls_through_to_group_skills():
+    adapter = _adapter(
+        [{"id": str(GROUP), "skills": ["projects/poker-ai"]}],
+        group_topics=[{"chat_id": GROUP, "topics": [{"name": "Ops", "thread_id": 7, "skill": ""}]}])
+    assert _event(adapter, _forum_msg(thread_id=7)).auto_skill == ["projects/poker-ai"]
 
 
 def test_listed_topic_without_skill_falls_through_to_group_skills():

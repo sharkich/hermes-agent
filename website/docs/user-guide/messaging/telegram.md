@@ -1042,8 +1042,8 @@ platforms:
 
 1. When a message arrives in a mapped group topic, Hermes looks up the `chat_id` and `thread_id` in `group_topics` config
 2. If a matching entry has a `skill` field, that skill is auto-loaded for the session — identical to DM topic skill binding
-3. Topics without a `skill` key get session isolation only (existing behavior, unchanged)
-4. Unmapped `thread_id` values or `chat_id` values fall through silently — no error, no skill
+3. Topics without a `skill` key get session isolation only, unless the group has a [group-wide skill binding](#group-wide-skill-binding)
+4. Unmapped `thread_id` values or `chat_id` values fall through silently — no error, no topic skill (a group-wide binding still applies)
 
 ### Differences from DM Topics
 
@@ -1077,6 +1077,7 @@ telegram:
 - A `group_topics` topic with its own `skill` **replaces** the group skills (no merge). A topic listed in `group_topics` without a `skill` still gets the group skills.
 - Only the `chat_id` is matched. A topic `thread_id` is never a binding key, because topic ids repeat across groups.
 - DMs and channels ignore `channel_skill_bindings`.
+- The key also works under `platforms.telegram:` and `platforms.telegram.extra:`, like other Telegram keys.
 - Skills load only on a new session. With `observe_unmentioned_group_messages` on, an observed message can open the topic's shared session before the first addressed message, so the skills may not load (the same holds for `group_topics` skills).
 
 ## Recent Bot API Features
