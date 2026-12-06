@@ -6735,6 +6735,11 @@ class TelegramAdapter(TelegramHeldInboundMixin, TelegramTopicRoutingMixin, BaseP
         if existing is None:
             pending[key] = event
             return
+        if existing.media_text_inlined or event.media_text_inlined:
+            # One flag per file, or admission refuses the batch; a photo's missing flag is None.
+            def padded(ev: MessageEvent) -> list:
+                return list(ev.media_text_inlined) + [None] * (len(ev.media_urls) - len(ev.media_text_inlined))
+            existing.media_text_inlined = padded(existing) + padded(event)
         existing.media_urls.extend(event.media_urls)
         existing.media_types.extend(event.media_types)
         if event.text:

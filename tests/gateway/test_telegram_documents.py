@@ -302,6 +302,44 @@ class TestMediaGroups:
         assert event.media_urls == ["/tmp/burst-one.jpg", "/tmp/burst-two.jpg"]
         assert len(event.media_types) == 2
 
+    @pytest.mark.asyncio
+    async def test_album_of_text_documents_keeps_one_inline_flag_per_file(self, adapter):
+        """Two .md files in one album: admission refuses an event whose flag count differs."""
+        docs = [
+            _make_document(file_name=name, mime_type="text/markdown", file_size=10,
+                           file_obj=_make_file_obj(body))
+            for name, body in (("spec.md", b"# spec"), ("update.md", b"# update"))
+        ]
+        await adapter._handle_media_message(
+            _make_update(_make_message(document=docs[0], caption="read both", media_group_id="g1")), MagicMock())
+        await adapter._handle_media_message(
+            _make_update(_make_message(document=docs[1], media_group_id="g1")), MagicMock())
+        await asyncio.sleep(adapter.MEDIA_GROUP_WAIT_SECONDS + 0.05)
+
+        adapter.handle_message.assert_awaited_once()
+        event = adapter.handle_message.await_args.args[0]
+        assert len(event.media_urls) == 2
+        assert event.media_text_inlined == [True, True]
+        assert "# spec" in event.text and "# update" in event.text and "read both" in event.text
+
+    @pytest.mark.asyncio
+    async def test_album_of_photo_and_document_pads_missing_flags(self, adapter):
+        """A photo carries no flag; merged with a document it is padded with None, not dropped."""
+        doc = _make_document(file_name="notes.md", mime_type="text/markdown", file_size=10,
+                             file_obj=_make_file_obj(b"notes"))
+        with patch("plugins.platforms.telegram.adapter.cache_image_from_bytes_async",
+                   new=AsyncMock(return_value="/tmp/album-photo.jpg")):
+            await adapter._handle_media_message(
+                _make_update(_make_message(photo=[_make_photo()], media_group_id="g2")), MagicMock())
+            await adapter._handle_media_message(
+                _make_update(_make_message(document=doc, media_group_id="g2")), MagicMock())
+            await asyncio.sleep(adapter.MEDIA_GROUP_WAIT_SECONDS + 0.05)
+
+        adapter.handle_message.assert_awaited_once()
+        event = adapter.handle_message.await_args.args[0]
+        assert len(event.media_urls) == 2
+        assert event.media_text_inlined == [None, True]
+
 
 # ---------------------------------------------------------------------------
 # TestSendVoice — outbound audio delivery
